@@ -1,21 +1,58 @@
 import crypto from "crypto";
 import { update, read } from "../../../lib/db";
 import { getUser } from "../../../lib/auth";
+import {
+  closeAssignments,
+  createAssignmentOffer,
+  ensureAssignmentOffers,
+  isResponderEmail,
+  needsAssignmentOffers,
+  serializeResponderAlert,
+  updateAssignmentStatus,
+} from "../../../lib/rescue-assignments.mjs";
 
 const NEEDS = ["rescue", "medical", "food", "other"];
 const STATUSES = ["active", "responding", "resolved", "cancelled"];
 const num = (v, lo, hi) => (Number.isFinite(Number(v)) && v !== null && v !== "" && Number(v) >= lo && Number(v) <= hi ? Number(v) : null);
+const serializeCitizenAlert = (alert) => {
+  const safe = { ...alert };
+  delete safe.ip;
+  delete safe.userId;
+  delete safe.phone;
+  delete safe.assignments;
+  return safe;
+};
 
 // Rescuers see every alert; everyone else sees only their own.
 export async function GET() {
   const user = await getUser();
   if (!user) return Response.json({ error: "Please log in." }, { status: 401 });
   let list = await read("sos");
-  if (user.role !== "responder") list = list.filter((a) => a.userId === user.id);
-  list = list.map(({ ip, ...a }) => a); // never expose IPs
+  if (user.role === "responder") {
+    const responderIds = (await read("users"))
+      .filter((member) => isResponderEmail(member.email, process.env.RESPONDER_EMAILS))
+      .map((member) => member.id);
+    if (needsAssignmentOffers(list, responderIds)) {
+      await update("sos", (alerts) => ensureAssignmentOffers(alerts, responderIds));
+      list = await read("sos");
+    }
+  }
+  if (user.role === "responder") {
+    list = list.map((alert) => serializeResponderAlert(alert, user.id)).filter(Boolean);
+  } else {
+    list = list.filter((alert) => alert.userId === user.id).map(serializeCitizenAlert);
+  }
   const rank = { active: 0, responding: 1, resolved: 2, cancelled: 3 };
   list.sort((a, b) => rank[a.status] - rank[b.status] || b.createdAt.localeCompare(a.createdAt));
-  return Response.json({ role: user.role, alerts: list.slice(0, 100) });
+  let teams = [];
+  if (user.role === "responder") {
+    const responderEmails = (process.env.RESPONDER_EMAILS || "").toLowerCase().split(",").map((s) => s.trim()).filter(Boolean);
+    teams = (await read("users"))
+      .filter((member) => responderEmails.includes(member.email?.toLowerCase()))
+      .filter((member) => num(member.lat, -90, 90) !== null && num(member.lng, -180, 180) !== null)
+      .map((member) => ({ id: member.id, name: member.name, lat: num(member.lat, -90, 90), lng: num(member.lng, -180, 180) }));
+  }
+  return Response.json({ role: user.role, alerts: list.slice(0, 100), teams });
 }
 
 // Open to everyone: a person in danger must not need an account.
@@ -33,6 +70,9 @@ export async function POST(req) {
   const lat = num(b.lat, -90, 90), lng = num(b.lng, -180, 180);
   const place = String(b.place || "").trim().slice(0, 120);
   if ((lat === null || lng === null) && !place) return Response.json({ error: "Share your location or type where you are." }, { status: 400 });
+  const severity = num(b.severity, 1, 5) ?? (b.need === "medical" ? 4 : b.need === "rescue" ? 3 : 2);
+  const responderUsers = (await read("users")).filter((member) => isResponderEmail(member.email, process.env.RESPONDER_EMAILS));
+  const createdAt = new Date().toISOString();
 
   const ip = (req.headers.get("x-forwarded-for") || "").split(",")[0].trim() || "unknown";
   const alert = {
@@ -44,9 +84,12 @@ export async function POST(req) {
     place,
     people: num(b.people, 1, 1000) ?? 1,
     need: NEEDS.includes(b.need) ? b.need : "rescue",
+    severity,
     note: String(b.note || "").trim().slice(0, 300),
     status: "active",
-    createdAt: new Date().toISOString(),
+    createdAt,
+    updatedAt: createdAt,
+    assignments: responderUsers.map((member) => createAssignmentOffer(member.id, createdAt)),
   };
 
   const result = await update("sos", (all) => {
@@ -72,13 +115,30 @@ export async function PATCH(req) {
     const a = all.find((x) => x.id === id);
     if (!a) return { code: 404 };
     const isOwner = a.userId === user.id;
-    // Owners may cancel or mark themselves safe; only rescuers can set "responding".
-    const allowed = user.role === "responder" || (isOwner && ["cancelled", "resolved"].includes(status));
-    if (!allowed) return { code: 403 };
-    a.status = status;
-    a.updatedAt = new Date().toISOString();
+    const now = new Date().toISOString();
+    if (isOwner && ["cancelled", "resolved"].includes(status)) {
+      if (!["active", "responding"].includes(a.status)) {
+        return { code: 409, error: "This emergency is already closed." };
+      }
+      closeAssignments(a, status, now);
+      return { alert: a };
+    }
+    if (user.role !== "responder") return { code: 403 };
+
+    const assignments = Array.isArray(a.assignments) ? a.assignments : [];
+    const assignedTo = assignments.find((assignment) => ["accepted", "responding"].includes(assignment.status));
+    if (assignedTo) {
+      if (assignedTo.teamId !== user.id) return { code: 403 };
+      const transition = updateAssignmentStatus(all, { alertId: a.id, teamId: user.id, status, at: now });
+      if (transition.code !== 200) return { code: transition.code, error: transition.error };
+    } else {
+      return { code: 403, error: "Accept this assignment in the rescue dashboard before updating its status." };
+    }
     return { alert: a };
   });
-  if (result.code) return Response.json({ error: result.code === 404 ? "Alert not found." : "Not allowed." }, { status: result.code });
-  return Response.json(result);
+  if (result.code) return Response.json({ error: result.error || (result.code === 404 ? "Alert not found." : "Not allowed.") }, { status: result.code });
+  const alert = user.role === "responder"
+    ? serializeResponderAlert(result.alert, user.id)
+    : serializeCitizenAlert(result.alert);
+  return Response.json({ alert });
 }

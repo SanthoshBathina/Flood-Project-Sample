@@ -1,4 +1,5 @@
 import "./globals.css";
+import "leaflet/dist/leaflet.css";
 import Link from "next/link";
 import { getUser } from "../lib/auth";
 import { Archivo, IBM_Plex_Sans } from "next/font/google";
@@ -21,6 +22,7 @@ export default async function RootLayout({ children }) {
           <nav>
             <Link href="/how-it-works">How it works</Link>
             <Link href="/dashboard">Dashboard</Link>
+            {user?.role === "responder" && <Link href="/rescue-dashboard">Rescue team</Link>}
             <Link href="/sos" className="btn small danger">SOS</Link>
             {user ? (
               <>

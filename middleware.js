@@ -30,4 +30,6 @@ export async function middleware(req) {
   return NextResponse.redirect(url);
 }
 
-export const config = { matcher: ["/dashboard/:path*", "/api/allocate/:path*"] };
+export const config = {
+  matcher: ["/dashboard/:path*", "/rescue-dashboard/:path*", "/api/allocate/:path*", "/api/rescue-team/:path*"],
+};

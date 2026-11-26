@@ -10,7 +10,7 @@ export default async function Sos() {
       <h1>Emergency SOS</h1>
       <p className="lead">
         {user?.role === "responder"
-          ? "Rescue team view: all alerts, newest active first. Update the status as teams respond."
+          ? "Review your eligible offers and assigned emergencies. Update status as your team responds."
           : "Trapped or in danger? Send your location to rescue teams in one tap."}
       </p>
       <SosPanel user={user} />

@@ -1,5 +1,11 @@
 "use client";
 import { useEffect, useState, useCallback } from "react";
+import dynamic from "next/dynamic";
+
+const EmergencyMap = dynamic(() => import("./EmergencyMap"), {
+  ssr: false,
+  loading: () => <div className="emergency-map-loading" role="status">Loading interactive map…</div>,
+});
 
 const NEEDS = { rescue: "Rescue / evacuation", medical: "Medical help", food: "Food & water", other: "Other" };
 const LABEL = { active: "Active", responding: "Help on the way", resolved: "Resolved", cancelled: "Cancelled" };
@@ -13,7 +19,7 @@ export default function SosPanel({ user }) {
   const [role, setRole] = useState(user?.role || "user");
   const [loc, setLoc] = useState(null); // { lat, lng, accuracy }
   const [locMsg, setLocMsg] = useState("");
-  const [form, setForm] = useState({ people: 1, need: "rescue", place: "", note: "", name: "", phone: user?.phone || "" });
+  const [form, setForm] = useState({ people: 1, need: "rescue", severity: 3, place: "", note: "", name: "", phone: user?.phone || "" });
   const [error, setError] = useState("");
   const [sent, setSent] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -82,9 +88,23 @@ export default function SosPanel({ user }) {
             {error && <p className="error" role="alert">{error}</p>}
 
             <p className="muted">
-              {loc ? `Location ready (accurate to about ${loc.accuracy} m).` : locMsg || "Location not shared yet."}{" "}
+              {loc ? (Number.isFinite(loc.accuracy) ? `Location ready (accurate to about ${loc.accuracy} m).` : "Location selected on the map.") : locMsg || "Location not shared yet."}{" "}
               <button type="button" className="link" onClick={getLocation}>{loc ? "Refresh" : "Share my location"}</button>
             </p>
+
+            <div className="location-picker">
+              <div className="location-picker-heading">
+                <strong>Select location on the map</strong>
+                <span>Tap the map or use your current location.</span>
+              </div>
+              <EmergencyMap
+                selectable
+                selectedLocation={loc}
+                onLocationSelect={(location) => { setLoc(location); setLocMsg(""); }}
+                onLocationError={setLocMsg}
+                showEmergencies={false}
+              />
+            </div>
 
             <div className="row wrap">
               <label className="field grow">What do you need?
@@ -94,6 +114,11 @@ export default function SosPanel({ user }) {
               </label>
               <label className="field">People with you
                 <input type="number" min="1" max="1000" value={form.people} onChange={set("people")} />
+              </label>
+              <label className="field">Severity
+                <select value={form.severity} onChange={set("severity")}>
+                  {[1, 2, 3, 4, 5].map((severity) => <option key={severity} value={severity}>{severity}</option>)}
+                </select>
               </label>
             </div>
             <label className="field">Where are you? {loc ? "(optional)" : "(required without location)"}
@@ -123,27 +148,43 @@ export default function SosPanel({ user }) {
           <a href="/login?next=/sos" className="btn small ghost">Log in</a>
         </section>
       )}
+      {user && (
+        <section className="panel emergency-map-panel">
+          <div className="card-head">
+            <div>
+              <h2>Emergency map</h2>
+              <p className="muted">{isResp ? "Your eligible offers, assigned emergencies and available rescue teams." : "Your authorized emergency locations."}</p>
+            </div>
+          </div>
+          <EmergencyMap />
+        </section>
+      )}
       {user && <section className={isResp ? "" : "panel"}>
-        <h2>{isResp ? "All alerts" : "Your alerts"}</h2>
+        <h2>{isResp ? "Eligible offers & assigned emergencies" : "Your alerts"}</h2>
         {alerts.length === 0 && <p className="muted">No alerts yet.</p>}
         {alerts.map((a) => (
           <article key={a.id} className={`card alert ${a.status}`}>
             <div className="card-head">
-              <h3>{isResp ? a.name : NEEDS[a.need]}</h3>
+              <h3>{isResp ? (a.name || "New assignment offer") : NEEDS[a.need]}</h3>
               <span className={`tag ${a.status}`}>{LABEL[a.status]}</span>
             </div>
             <p className="muted">
               {NEEDS[a.need]} · {a.people} {a.people === 1 ? "person" : "people"} · {ago(a.createdAt)}
             </p>
+            {isResp && a.assignmentStatus === "offered" && (
+              <p className="muted">Assignment awaiting your decision. <a href="/rescue-dashboard">Open rescue dashboard</a></p>
+            )}
             {a.place && <p>{a.place}</p>}
             {a.note && <p>{a.note}</p>}
             <p className="muted">
-              {isResp && <>Phone: <a href={`tel:${a.phone}`}>{a.phone}</a> · </>}
+              {isResp && a.phone && <>Phone: <a href={`tel:${a.phone}`}>{a.phone}</a> · </>}
               {a.lat !== null && <a href={mapUrl(a)} target="_blank" rel="noreferrer">Open in Maps</a>}
             </p>
             <div className="row wrap">
-              {isResp && a.status === "active" && <button className="btn small" onClick={() => setStatus(a.id, "responding")}>Mark responding</button>}
-              {isResp && ["active", "responding"].includes(a.status) && <button className="btn small ghost" onClick={() => setStatus(a.id, "resolved")}>Mark resolved</button>}
+              {isResp && a.assignmentStatus === "accepted" && <button className="btn small" onClick={() => setStatus(a.id, "responding")}>Mark responding</button>}
+              {isResp && a.assignmentStatus === "responding" && <button className="btn small ghost" onClick={() => setStatus(a.id, "resolved")}>Mark resolved</button>}
+              {isResp && !a.assignmentStatus && a.status === "active" && <button className="btn small" onClick={() => setStatus(a.id, "responding")}>Mark responding</button>}
+              {isResp && !a.assignmentStatus && ["active", "responding"].includes(a.status) && <button className="btn small ghost" onClick={() => setStatus(a.id, "resolved")}>Mark resolved</button>}
               {!isResp && ["active", "responding"].includes(a.status) && (
                 <>
                   <button className="btn small ghost" onClick={() => setStatus(a.id, "resolved")}>I&apos;m safe</button>
